@@ -1,30 +1,29 @@
 package api
 
 import (
+	"net/http"
+
 	"github.com/fako1024/btscale/pkg/scale"
-	"github.com/gofiber/fiber/v2"
 )
 
 // API denotes a REST API for a scale
 type API struct {
-	scale  scale.Scale
-	router *fiber.App
+	scale scale.Scale
 }
 
 // New instantiates a new API
 func New(s scale.Scale, endpoint string) *API {
 
 	api := API{
-		scale:  s,
-		router: fiber.New(),
+		scale: s,
 	}
 
 	// Setup routes
-	api.router.Post("/toggle_buzzer", api.handleToggleBuzzer())
+	http.HandleFunc("/toggle_buzzer", api.handleToggleBuzzer())
 
 	// Start to listen in goroutine
 	go func() {
-		if err := api.router.Listen(endpoint); err != nil {
+		if err := http.ListenAndServe(endpoint, nil); err != http.ErrServerClosed {
 			panic(err)
 		}
 	}()
@@ -32,8 +31,16 @@ func New(s scale.Scale, endpoint string) *API {
 	return &api
 }
 
-func (api *API) handleToggleBuzzer() func(c *fiber.Ctx) error {
-	return func(c *fiber.Ctx) error {
-		return api.scale.ToggleBuzzingOnTouch()
+func (api *API) handleToggleBuzzer() func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := api.scale.ToggleBuzzingOnTouch(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
 	}
 }
