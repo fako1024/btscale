@@ -8,6 +8,7 @@
 This package allows to extract structured data from bluetooth-based remote scales and provides a management interface to control said devices. Usage is fairly trivial (see examples directory for a simple console logger implementation and a tool for controlling basic functions).
 
 ## Features
+- Local Bluetooth or the Home Assistant Felicita MQTT 0.2.0 bridge
 - Control of basic settings (via multiple interfaces)
   - Status
   - Battery level
@@ -117,7 +118,97 @@ type Scale interface {
 }
 ```
 
-## Example
+## Felicita over MQTT
+
+`felicita.New()` uses local GATT. Pass `felicita.WithMQTT(cfg)` to use the
+same `*felicita.Felicita` and `scale.Scale` API on a host without a Bluetooth
+adapter, BlueZ, D-Bus or elevated privileges. Home Assistant selects the
+device and owns the BLE connection. `New` rejects repeated `WithMQTT` options
+and combinations with `WithDevice`, `WithDeviceID` or `WithDeviceName` in
+either order. `WithMQTT` takes a copy of the configuration.
+
+```go
+package main
+
+import (
+    "log"
+    "os"
+    "time"
+
+    "github.com/fako1024/btscale/pkg/felicita"
+    "github.com/fako1024/btscale/pkg/scale"
+)
+
+func main() {
+    cfg := felicita.MQTTConfig{
+        BrokerURL:    "ssl://mqtt.example.org:8883",
+        TopicPrefix:  "ble/felicita",
+        ClientID:     "", // generate a unique ID
+        Username:     os.Getenv("MQTT_USERNAME"),
+        Password:     os.Getenv("MQTT_PASSWORD"),
+        CAFile:       os.Getenv("MQTT_CA_FILE"),
+        WriteTimeout: 5 * time.Second,
+    }
+    f, err := felicita.New(felicita.WithMQTT(cfg),
+        felicita.WithLogger(scale.NewDefaultLogger(false)))
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer f.Close()
+
+    var s scale.Scale = f
+    data := make(chan scale.DataPoint, 64)
+    s.SetDataChannel(data)
+    select {
+    case d := <-data:
+        log.Printf("%s: %.2f %s", d.TimeStamp, d.Weight, d.Unit)
+    case <-time.After(30 * time.Second):
+        log.Printf("No fresh reading; status: %v", s.ConnectionStatus())
+    }
+}
+```
+
+For a plaintext broker on a trusted network, the minimal configuration is:
+
+```go
+s, err := felicita.New(felicita.WithMQTT(felicita.MQTTConfig{
+    BrokerURL: "tcp://localhost:1883",
+}))
+```
+
+- Use `tcp://host:port` or `ssl://host:port` without embedded credentials.
+  TLS verifies the server name and system trust roots. `CAFile` optionally
+  adds PEM roots for `ssl`. Supply a unique `ClientID` per process or leave
+  it empty. The default prefix is `ble/felicita`; omit leading/trailing
+  slashes, empty levels and MQTT wildcards.
+- `New` validates configuration synchronously. The client connects and
+  resubscribes in the background with bounded backoff. It starts in
+  `StateScanning`. A fresh, valid `P/notify` frame establishes `StateConnected`;
+  a retained `P/connected=true` alone does not. `false`, broker loss or about
+  10 seconds of silence disconnects an active stream. The next valid frame
+  reconnects it. `WithForceBuzzerSettingOnConnect(felicita.BuzzerSettingOff)`
+  optionally adjusts the touch buzzer once per stream.
+- `P/notify` carries raw FFE1 bytes. Each sample gets a Go receipt timestamp,
+  even for repeated weights. QoS 0 can lose samples. An ordered 512-event queue
+  reserves 16 slots for state changes and logs overflow through `WithLogger`.
+  Handlers can call `Buzz` synchronously. They must return for shutdown to
+  finish; call `Close` outside handlers. Channels remain caller-owned across
+  reconnects and shutdown. Closing Go leaves the bridge's BLE link alone.
+- Commands require a live stream. Each `P/write/<id>` carries one non-retained
+  byte. `WriteTimeout` (zero defaults to 5 seconds) covers publish and the
+  matching `P/write_result/<id>` reply together. Only `ok` confirms the GATT
+  write. `Buzz` additionally waits for flag feedback after each toggle.
+  A timeout can mean the command executed but the reply was lost. Commands
+  are never automatically retried or replayed.
+- Use one bridge and one command producer per prefix `P`. Restrict publish
+  access to `P/write/+` to that controller and never retain commands: a live
+  retained publish can arrive with the retain bit cleared. Synchronize both
+  clocks; the bridge accepts command IDs within ±10 seconds.
+
+Run `go test ./pkg/felicita -run '^TestLocalBrokerSmoke$'` for a loopback
+MQTT broker and mock scale test. It requires no installed broker or hardware.
+
+## Local Bluetooth example
 ```go
 // Initialize a simple logger for convenience
 log := logrus.StandardLogger()

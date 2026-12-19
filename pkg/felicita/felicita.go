@@ -1,10 +1,12 @@
 package felicita
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fako1024/btscale/pkg/scale"
@@ -33,41 +35,51 @@ const (
 	btSettleRetries = 100
 )
 
+var _ scale.Scale = (*Felicita)(nil)
+
 // Felicita denotes a Felicita bluetooth scale
 type Felicita struct {
-	connectionStatus scale.ConnectionStatus
-	batteryLevel     byte
-	isBuzzingOnTouch bool
-	unit             scale.Unit
-
-	timer *stopwatch.Stopwatch
-
-	deviceID                    string
-	deviceName                  string
+	btPeripheral                gatt.Peripheral
+	btDevice                    gatt.Device
+	logger                      scale.Logger
+	closeErr                    error
+	commands                    chan struct{}
+	btCharacteristic            *gatt.Characteristic
+	remote                      *mqttTransport
+	dataChan                    chan scale.DataPoint
+	stateChangeHandler          func(status scale.ConnectionStatus)
+	doneChan                    chan struct{}
+	releasePeripheral           chan struct{}
+	dataHandler                 func(data scale.DataPoint)
+	mqttConfig                  *MQTTConfig
+	timer                       *stopwatch.Stopwatch
+	stateChangeChan             chan scale.ConnectionStatus
+	connectionStatus            scale.ConnectionStatus
+	unit                        scale.Unit
 	forceBuzzerSettingOnConnect BuzzerSetting
+	deviceName                  string
+	deviceID                    string
+	mqttSelections              int
+	closeOnce                   sync.Once
+	mu                          sync.Mutex
 	hasReceivedData             bool
-
-	stateChangeHandler func(status scale.ConnectionStatus)
-	stateChangeChan    chan scale.ConnectionStatus
-
-	dataHandler func(data scale.DataPoint)
-	dataChan    chan scale.DataPoint
-	doneChan    chan struct{}
-
-	btDevice         gatt.Device
-	btPeripheral     gatt.Peripheral
-	btCharacteristic *gatt.Characteristic
-
-	logger scale.Logger
+	isBuzzingOnTouch            bool
+	batteryLevel                byte
+	closed                      bool
+	localOption                 bool
 }
 
 // New instantiates a new Felicita struct, executing functional options, if any
 func New(options ...func(*Felicita)) (*Felicita, error) {
+	return newScale(gatt.NewDevice, options...)
+}
 
+func newScale(open func(...gatt.Option) (gatt.Device, error), options ...func(*Felicita)) (*Felicita, error) {
 	// Initialize a new instance of a Felicita scale
 	f := &Felicita{
 		deviceName: defaultDeviceName,
 		doneChan:   make(chan struct{}),
+		commands:   make(chan struct{}, 1),
 		logger:     &scale.NullLogger{},
 	}
 
@@ -76,12 +88,27 @@ func New(options ...func(*Felicita)) (*Felicita, error) {
 		option(f)
 	}
 
+	if f.mqttConfig != nil {
+		if f.localOption || f.mqttSelections != 1 {
+			return nil, errors.New("select MQTT once and omit local Bluetooth device options")
+		}
+
+		if err := f.startMQTT(*f.mqttConfig); err != nil {
+			return nil, err
+		}
+
+		return f, nil
+	}
+
 	// Initialize a new GATT device (if not provided as option)
+	f.releasePeripheral = make(chan struct{})
+
 	if f.btDevice == nil {
-		btDevice, err := gatt.NewDevice(defaultBTClientOptions...)
+		btDevice, err := open(defaultBTClientOptions...)
 		if err != nil {
 			return nil, err
 		}
+
 		f.btDevice = btDevice
 	}
 
@@ -90,46 +117,70 @@ func New(options ...func(*Felicita)) (*Felicita, error) {
 
 // ConnectionStatus returns the current status of the bluetooth device
 func (f *Felicita) ConnectionStatus() scale.ConnectionStatus {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	return f.connectionStatus
 }
 
 // IsBuzzingOnTouch returns if the scale buzzer is turned on or not (on user interaction)
 func (f *Felicita) IsBuzzingOnTouch() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	return f.isBuzzingOnTouch
 }
 
 // BatteryLevel returns the current battery level
 func (f *Felicita) BatteryLevel() float64 {
-	return parseBatteryLevel(f.batteryLevel)
+	return parseBatteryLevel(byte(f.BatteryLevelRaw()))
 }
 
 // BatteryLevelRaw returns the current battery level in its raw form
 func (f *Felicita) BatteryLevelRaw() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	return int(f.batteryLevel)
 }
 
 // Unit returns the current weight unit
 func (f *Felicita) Unit() scale.Unit {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	return f.unit
 }
 
 // SetStateChangeHandler defines a handler function that is called upon state change
 func (f *Felicita) SetStateChangeHandler(fn func(status scale.ConnectionStatus)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	f.stateChangeHandler = fn
 }
 
 // SetStateChangeChannel defines a handler function that is called upon state change
 func (f *Felicita) SetStateChangeChannel(ch chan scale.ConnectionStatus) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	f.stateChangeChan = ch
 }
 
 // SetDataHandler defines a handler function that is called upon retrieval of data
 func (f *Felicita) SetDataHandler(fn func(data scale.DataPoint)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	f.dataHandler = fn
 }
 
 // SetDataChannel defines a handler function that is called upon retrieval of data
 func (f *Felicita) SetDataChannel(ch chan scale.DataPoint) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	f.dataChan = ch
 }
 
@@ -139,45 +190,27 @@ func (f *Felicita) Tare() error {
 }
 
 // Buzz requests the scale to beep / buzz n times
-func (f *Felicita) Buzz(n int) (err error) {
-
+func (f *Felicita) Buzz(n int) error {
 	if n <= 0 {
 		return fmt.Errorf("invalid number of beeps requested: %d", n)
 	}
 
-	// If the buzzer is currently turned on, shortly turn it off and ensure it is
-	// re-enabled at the end of the function. In this case, n is reduced by one since
-	// enabling the buzzer will cause yet another buzz at the end
-	if f.IsBuzzingOnTouch() {
-		if err = f.ToggleBuzzingOnTouch(); err != nil {
-			return
-		}
-		n--
-		if err = f.waitForBuzzer(false); err != nil {
-			return
-		}
-
-		defer func() {
-			if derr := f.ToggleBuzzingOnTouch(); derr != nil {
-				err = derr
-				return
+	return f.sequence(nil, func(c command) error {
+		initial := f.IsBuzzingOnTouch()
+		// Enabling touch produces a beep. Restore the initial state after
+		// each pair, stopping immediately on ambiguous writes or feedback.
+		for i := 0; i < n; i++ {
+			if err := c.toggleAndWait(!initial); err != nil {
+				return err
 			}
-			if derr := f.waitForBuzzer(true); derr != nil {
-				err = derr
-				return
+
+			if err := c.toggleAndWait(initial); err != nil {
+				return err
 			}
-		}()
-	}
-
-	for i := 0; i < n; i++ {
-
-		// Buzz once, then restore former state
-		if err = f.buzzAndRestore(); err != nil {
-			return
 		}
-	}
 
-	return nil
+		return nil
+	})
 }
 
 // ToggleBuzzingOnTouch turns the buzzer (on user interaction) on / off
@@ -187,14 +220,13 @@ func (f *Felicita) ToggleBuzzingOnTouch() error {
 
 // SetUnit changes the weight unit from / to g / oz
 func (f *Felicita) SetUnit(unit scale.Unit) error {
+	return f.sequence(nil, func(c command) error {
+		if current := f.Unit(); current != scale.UnitUnknown && current == unit {
+			return nil
+		}
 
-	// Check if the unit is already set to the expected value
-	if f.unit != scale.UnitUnknown && f.unit == unit {
-		return nil
-	}
-
-	// Toggle unit, if not
-	return f.write(cmdToggleUnit)
+		return c.send(cmdToggleUnit)
+	})
 }
 
 // TogglePrecision toggles the weight precision between 0.1 and 0.01
@@ -204,47 +236,24 @@ func (f *Felicita) TogglePrecision() error {
 
 // StartTimer starts the timer / stopwatch
 func (f *Felicita) StartTimer() error {
-	if err := f.write(cmdStartTimer); err != nil {
-		return err
-	}
-
-	if f.timer == nil {
-		f.timer = stopwatch.Start(0)
-	} else {
-		f.timer.Start(0)
-	}
-
-	return nil
+	return f.write(cmdStartTimer)
 }
 
 // StopTimer stops the timer / stopwatch
 func (f *Felicita) StopTimer() error {
-	if err := f.write(cmdStopTimer); err != nil {
-		return err
-	}
-
-	if f.timer != nil {
-		f.timer.Stop()
-	}
-
-	return nil
+	return f.write(cmdStopTimer)
 }
 
 // ResetTimer resets the timer / stopwatch
 func (f *Felicita) ResetTimer() error {
-	if err := f.write(cmdResetTimer); err != nil {
-		return err
-	}
-
-	if f.timer != nil {
-		f.timer.Reset()
-	}
-
-	return nil
+	return f.write(cmdResetTimer)
 }
 
 // ElapsedTime returns the current timer value
 func (f *Felicita) ElapsedTime() time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	if f.timer != nil {
 		return f.timer.ElapsedTime()
 	}
@@ -254,16 +263,27 @@ func (f *Felicita) ElapsedTime() time.Duration {
 
 // Close terminates the connection to the device
 func (f *Felicita) Close() error {
-	close(f.doneChan)
+	f.closeOnce.Do(func() {
+		if f.remote != nil {
+			f.remote.stop()
+			return
+		}
 
-	_ = f.btDevice.StopScanning()
-	return f.btDevice.RemoveAllServices()
+		f.mu.Lock()
+		f.closed = true
+		close(f.doneChan)
+		f.mu.Unlock()
+
+		_ = f.btDevice.StopScanning()
+		f.closeErr = f.btDevice.RemoveAllServices()
+	})
+
+	return f.closeErr
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
 func (f *Felicita) subscribe() error {
-
 	// Register handlers
 	f.btDevice.Handle(
 		gatt.AddPeripheralDiscovered(f.genOnPeriphDiscovered()),
@@ -276,31 +296,117 @@ func (f *Felicita) subscribe() error {
 }
 
 func (f *Felicita) setStatus(state scale.State, err error) {
-	f.connectionStatus = scale.ConnectionStatus{
+	status := scale.ConnectionStatus{
 		State: state,
 		Error: err,
 	}
 
-	// Call handler function, if any
-	if f.stateChangeHandler != nil {
-		f.stateChangeHandler(f.connectionStatus)
+	f.mu.Lock()
+	f.connectionStatus = status
+	f.mu.Unlock()
+	f.deliverStatus(status)
+}
+
+func (f *Felicita) deliverStatus(status scale.ConnectionStatus) {
+	f.mu.Lock()
+	handler, ch := f.stateChangeHandler, f.stateChangeChan
+	f.mu.Unlock()
+
+	if handler != nil {
+		handler(status)
 	}
 
 	// Put state change on channel, if any
-	if f.stateChangeChan != nil {
+	if ch != nil {
 		select {
-		case f.stateChangeChan <- f.connectionStatus:
+		case ch <- status:
 		default:
 		}
 	}
 }
 
 func (f *Felicita) write(cmd byte) error {
-	if f.btPeripheral == nil || f.btCharacteristic == nil {
-		return fmt.Errorf("failed to write to uninitialized device")
+	return f.sequence(nil, func(c command) error {
+		if err := c.send(cmd); err != nil {
+			return err
+		}
+
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		switch cmd {
+		case cmdStartTimer:
+			if f.timer == nil {
+				f.timer = stopwatch.Start(0)
+			} else {
+				f.timer.Start(0)
+			}
+		case cmdStopTimer:
+			if f.timer != nil {
+				f.timer.Stop()
+			}
+		case cmdResetTimer:
+			if f.timer != nil {
+				f.timer.Reset()
+			}
+		}
+
+		return nil
+	})
+}
+
+type command struct {
+	*Felicita
+	lost <-chan struct{}
+}
+
+var errOffline = errors.New("scale disconnected")
+
+// Pin even queued commands to the original stream, including all buzzer steps.
+func (f *Felicita) sequence(link <-chan struct{}, run func(command) error) error {
+	if f.remote != nil && link == nil {
+		f.mu.Lock()
+		link = f.remote.link
+		f.mu.Unlock()
+
+		if link == nil {
+			return errOffline
+		}
 	}
 
-	return f.btPeripheral.WriteCharacteristic(f.btCharacteristic, []byte{cmd}, false)
+	select {
+	case f.commands <- struct{}{}:
+		defer func() { <-f.commands }()
+	case <-link:
+		return errOffline
+	case <-f.doneChan:
+		return errOffline
+	}
+
+	select {
+	case <-link:
+		return errOffline
+	case <-f.doneChan:
+		return errOffline
+	default:
+		return run(command{f, link})
+	}
+}
+
+func (c command) send(cmd byte) error {
+	if c.remote != nil {
+		return c.remote.write(c.lost, cmd)
+	}
+
+	c.mu.Lock()
+	p, characteristic := c.btPeripheral, c.btCharacteristic
+	c.mu.Unlock()
+
+	if p == nil || characteristic == nil {
+		return errors.New("failed to write to uninitialized device")
+	}
+
+	return p.WriteCharacteristic(characteristic, []byte{cmd}, false)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -309,9 +415,11 @@ func (f *Felicita) onStateChanged(d gatt.Device, s gatt.State) {
 	switch s {
 	case gatt.StatePoweredOn:
 		f.setStatus(scale.StateScanning, nil)
+
 		if err := d.Scan([]gatt.UUID{}, false); err != nil {
 			f.logger.Warnf("failed to enable initial scanning: %s", err)
 		}
+
 		return
 	case gatt.StatePoweredOff:
 		f.setStatus(scale.StateDisconnected, nil)
@@ -325,7 +433,6 @@ func (f *Felicita) onStateChanged(d gatt.Device, s gatt.State) {
 
 func (f *Felicita) genOnPeriphDiscovered() func(p gatt.Peripheral, arg2 *gatt.Advertisement, arg3 int) {
 	return func(p gatt.Peripheral, arg2 *gatt.Advertisement, arg3 int) {
-
 		f.logger.Debugf("discovered device `%s/%s`", p.Name(), p.ID())
 
 		if !f.thisDevice(p) {
@@ -338,6 +445,7 @@ func (f *Felicita) genOnPeriphDiscovered() func(p gatt.Peripheral, arg2 *gatt.Ad
 		if err := p.Device().StopScanning(); err != nil {
 			f.logger.Warnf("failed to stop initial scanning: %s", err)
 		}
+
 		if err := p.Device().Connect(p); err != nil {
 			f.logger.Errorf("Failed to connect device `%s/%s`: %s", p.Name(), p.ID(), err)
 		}
@@ -347,7 +455,6 @@ func (f *Felicita) genOnPeriphDiscovered() func(p gatt.Peripheral, arg2 *gatt.Ad
 }
 
 func (f *Felicita) onPeriphConnected(p gatt.Peripheral, connErr error) {
-
 	if !f.thisDevice(p) {
 		return
 	}
@@ -355,8 +462,10 @@ func (f *Felicita) onPeriphConnected(p gatt.Peripheral, connErr error) {
 	f.logger.Debugf("connected peripheral `%s/%s`", p.Name(), p.ID())
 
 	f.setStatus(scale.StateConnected, nil)
+
 	defer func() {
 		_ = p.Device().CancelConnection(p)
+
 		f.setStatus(scale.StateDisconnected, connErr)
 	}()
 
@@ -372,19 +481,22 @@ func (f *Felicita) onPeriphConnected(p gatt.Peripheral, connErr error) {
 		connErr = fmt.Errorf("failed to discover services: %w", err)
 		return
 	}
+
 	for _, s := range ss {
 		if s.UUID().String() == dataService {
-
 			// Discover characteristics
 			cs, err := p.DiscoverCharacteristics(nil, s)
 			if err != nil {
 				connErr = fmt.Errorf("failed to discover characteristics: %w", err)
 				return
 			}
+
 			for _, c := range cs {
 				if c.UUID().String() == dataCharacteristic {
+					f.mu.Lock()
 					f.btPeripheral = p
 					f.btCharacteristic = c
+					f.mu.Unlock()
 
 					// Discover descriptors
 					_, err := p.DiscoverDescriptors(nil, c)
@@ -403,12 +515,16 @@ func (f *Felicita) onPeriphConnected(p gatt.Peripheral, connErr error) {
 	}
 
 	f.logger.Debugf("waiting to release peripheral `%s/%s`", p.Name(), p.ID())
-	<-f.doneChan
+
+	select {
+	case <-f.doneChan:
+	case <-f.releasePeripheral:
+	}
+
 	f.logger.Debugf("released peripheral `%s/%s`", p.Name(), p.ID())
 }
 
 func (f *Felicita) onPeriphDisconnected(p gatt.Peripheral, _ error) {
-
 	if !f.thisDevice(p) {
 		return
 	}
@@ -418,98 +534,168 @@ func (f *Felicita) onPeriphDisconnected(p gatt.Peripheral, _ error) {
 
 	time.Sleep(100 * time.Millisecond)
 	f.setStatus(scale.StateScanning, nil)
+
 	if err := f.btDevice.Scan([]gatt.UUID{}, false); err != nil {
 		f.logger.Warnf("failed to re-enable scanning after disconnect: %s", err)
 	}
 }
 
 func (f *Felicita) thisDevice(p gatt.Peripheral) bool {
-
 	// Check if name and / or device ID have been overridden
 	if f.deviceID != "" && strings.EqualFold(p.ID(), f.deviceID) {
 		return true
 	}
+
 	return strings.EqualFold(p.Name(), f.deviceName)
 }
 
 func (f *Felicita) disconnect() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.closed {
+		return
+	}
+
+	f.hasReceivedData = false
 	select {
-	case f.doneChan <- struct{}{}:
+	case f.releasePeripheral <- struct{}{}:
 	default:
 	}
 }
 
 func (f *Felicita) receiveData(_ *gatt.Characteristic, req []byte, err error) {
-
-	if err != nil || len(req) != 18 {
+	if err != nil {
 		return
 	}
 
-	weight, convErr := strconv.ParseFloat(string(req[2:9]), 64)
-	if convErr != nil {
+	s, ok := decode(req, time.Now())
+	if !ok {
 		return
 	}
-	dataPoint := scale.DataPoint{
-		TimeStamp: time.Now(),
-		Weight:    weight / 100.,
-		Unit:      parseUnit(req[9:11]),
-	}
-	f.batteryLevel = req[15]
-	f.isBuzzingOnTouch = parseSignalFlag(req[14])
-	f.unit = dataPoint.Unit
 
-	// Upon first data reception, check if the Buzzer is configured as expected and
-	// attempt to force the setting if not (unles not configured)
-	f.forceBuzzerSetting()
+	f.mu.Lock()
+	first := f.apply(s)
+	f.mu.Unlock()
+
+	if first {
+		f.forceBuzzerSetting(nil)
+	}
+
+	f.deliverData(s.point)
+}
+
+type sample struct {
+	point   scale.DataPoint
+	battery byte
+	buzzer  bool
+}
+
+func decode(req []byte, received time.Time) (sample, bool) {
+	if len(req) != 18 {
+		return sample{}, false
+	}
+
+	weight, err := strconv.ParseFloat(string(req[2:9]), 64)
+	if err != nil {
+		return sample{}, false
+	}
+
+	return sample{
+		point:   scale.DataPoint{TimeStamp: received, Weight: weight / 100, Unit: parseUnit(req[9:11])},
+		battery: req[15],
+		buzzer:  parseSignalFlag(req[14]),
+	}, true
+}
+
+// apply updates feedback before delivery. Caller holds mu.
+func (f *Felicita) apply(s sample) bool {
+	first := !f.hasReceivedData
 	f.hasReceivedData = true
+	f.batteryLevel = s.battery
+	f.isBuzzingOnTouch = s.buzzer
+	f.unit = s.point.Unit
 
-	// Call handler function, if any
-	if f.dataHandler != nil {
-		f.dataHandler(dataPoint)
+	return first
+}
+
+func (f *Felicita) deliverData(point scale.DataPoint) {
+	f.mu.Lock()
+	handler, ch := f.dataHandler, f.dataChan
+	f.mu.Unlock()
+
+	if handler != nil {
+		handler(point)
 	}
 
-	// Put data point on channel, if any
-	if f.dataChan != nil {
-		f.dataChan <- dataPoint
+	if ch != nil {
+		select {
+		case ch <- point:
+		case <-f.doneChan:
+		}
 	}
 }
 
-func (f *Felicita) buzzAndRestore() (err error) {
-	if err = f.ToggleBuzzingOnTouch(); err != nil {
-		return
-	}
-	if err = f.waitForBuzzer(true); err != nil {
-		return
-	}
-	if err = f.ToggleBuzzingOnTouch(); err != nil {
-		return
-	}
-	if err = f.waitForBuzzer(false); err != nil {
-		return
+func (c command) toggleAndWait(target bool) error {
+	if err := c.send(cmdToggleBuzzer); err != nil {
+		return err
 	}
 
-	return
+	return c.waitForBuzzer(target)
 }
 
-func (f *Felicita) waitForBuzzer(targetState bool) error {
-	for i := 0; i < btSettleRetries; i++ {
-		if f.IsBuzzingOnTouch() == targetState {
+func (c command) waitForBuzzer(targetState bool) error {
+	tick := time.NewTicker(btSettleDelay)
+	defer tick.Stop()
+
+	timeout := time.NewTimer(btSettleRetries * btSettleDelay)
+	defer timeout.Stop()
+
+	for {
+		select {
+		case <-c.lost:
+			return errOffline
+		case <-c.doneChan:
+			return errOffline
+		default:
+		}
+
+		if c.IsBuzzingOnTouch() == targetState {
 			return nil
 		}
-		time.Sleep(btSettleDelay)
-	}
 
-	return fmt.Errorf("target buzzer state %v was not reached within %v", targetState, time.Duration(btSettleRetries)*btSettleDelay)
+		select {
+		case <-c.lost:
+			return errOffline
+		case <-c.doneChan:
+			return errOffline
+		case <-tick.C:
+		case <-timeout.C:
+			return fmt.Errorf("target buzzer state %v was not reached within %v", targetState, btSettleRetries*btSettleDelay)
+		}
+	}
 }
 
-func (f *Felicita) forceBuzzerSetting() {
-	if !f.hasReceivedData && f.forceBuzzerSettingOnConnect != "" {
-		if f.isBuzzingOnTouch && f.forceBuzzerSettingOnConnect == BuzzerSettingOff ||
-			!f.isBuzzingOnTouch && f.forceBuzzerSettingOnConnect == BuzzerSettingOn {
-			if err := f.ToggleBuzzingOnTouch(); err != nil {
-				f.logger.Warnf("failed to force buzzer setting to `%s`: %s", f.forceBuzzerSettingOnConnect, err)
-			}
+func (f *Felicita) forceBuzzerSetting(link <-chan struct{}) {
+	setting := f.forceBuzzerSettingOnConnect
+	if setting != BuzzerSettingOff && setting != BuzzerSettingOn {
+		return
+	}
+
+	err := f.sequence(link, func(c command) error {
+		target := setting == BuzzerSettingOn
+		if f.IsBuzzingOnTouch() == target {
+			return nil
 		}
+
+		if f.remote != nil {
+			return c.toggleAndWait(target)
+		}
+
+		return c.send(cmdToggleBuzzer)
+	})
+	if err != nil {
+		f.logger.Warnf("failed to force buzzer setting to `%s`: %s", setting, err)
 	}
 }
 
@@ -523,6 +709,7 @@ func parseUnit(data []byte) scale.Unit {
 	if strings.Contains(strings.ToLower(string(data)), "g") {
 		return scale.UnitGrams
 	}
+
 	if strings.Contains(strings.ToLower(string(data)), "oz") {
 		return scale.UnitOz
 	}
@@ -531,7 +718,6 @@ func parseUnit(data []byte) scale.Unit {
 }
 
 func parseBatteryLevel(data byte) float64 {
-
 	val := int(data)
 	if val < minBatteryLevel {
 		return 0.
