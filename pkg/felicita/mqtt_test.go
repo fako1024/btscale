@@ -384,7 +384,7 @@ func (p stalledPublisher) Publish(topic string, _ byte, _ bool, _ interface{}) m
 }
 
 func TestEarlyReplyAndSilence(t *testing.T) {
-	f := &Felicita{commands: make(chan struct{}, 1)}
+	f := &Felicita{commands: make(chan struct{}, 1), logger: &scale.NullLogger{}}
 	m := &mqttTransport{
 		Felicita: f, broker: &broker{cfg: MQTTConfig{TopicPrefix: "p", WriteTimeout: time.Second}},
 		deliveries: make(chan delivery, 32), requests: make(chan *request),

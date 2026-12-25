@@ -208,6 +208,49 @@ s, err := felicita.New(felicita.WithMQTT(felicita.MQTTConfig{
 Run `go test ./pkg/felicita -run '^TestLocalBrokerSmoke$'` for a loopback
 MQTT broker and mock scale test. It requires no installed broker or hardware.
 
+### Test the bridge without brew
+
+Stop other command producers for this prefix. From the repository root, start
+the logger in read-only mode:
+
+```sh
+go run ./cmd/logger -mqtt-broker tcp://localhost:1883
+```
+
+For authenticated TLS set `MQTT_USERNAME` and `MQTT_PASSWORD` in the
+environment. Set `MQTT_CA_FILE` for a private CA. To exercise writes as well:
+
+```sh
+go run ./cmd/logger -mqtt-broker ssl://mqtt.example.org:8883 \
+  -mqtt-prefix ble/felicita -interactive
+```
+
+Wait for `scale connected`, then type one command per line:
+
+| Commands | What to check |
+| --- | --- |
+| `status`, `help`, `quit` | Current connection, command list, clean shutdown |
+| `tare` | Weight returns to zero |
+| `buzz 1`, `buzz 2` | One or two beeps; `touch` returns to its initial value |
+| `toggle-buzzer`, `toggle-precision` | Touch flag or display precision changes |
+| `unit oz`, `unit g` | Subsequent readings use the selected unit |
+| `timer start`, `timer stop`, `timer reset` | Timer on the scale and elapsed time in the log |
+
+Power-cycle the scale and check that readings resume in the same process.
+Use `-force-buzzer on` or `-force-buzzer off` to test automatic adjustment
+on each connection; this can send a command even without `-interactive`.
+`-mqtt-client-id` and `-mqtt-write-timeout` override the generated ID and
+5-second deadline. Press Ctrl+C to exit in either mode.
+
+For a silent `buzz 1`, add `-debug -quiet` to the interactive command.
+`status` reads local state. A complete `buzz 1` requires two `0x42` writes,
+each with its own `ok` bridge reply and a change of the touch flag (FFE1
+byte 14, zero-based). `0x22` means enabled; the captured off value is `0x55`.
+If publish completes without a reply, check the matching `P/write/<id>` and
+`P/write_result/<id>` in the broker and bridge logs, including topic permissions.
+If both replies arrive and the flag changes twice, the protocol sequence
+completed; it cannot confirm audible sound.
+
 ## Local Bluetooth example
 ```go
 // Initialize a simple logger for convenience

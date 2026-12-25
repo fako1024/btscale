@@ -321,6 +321,7 @@ func (m *mqttTransport) write(link <-chan struct{}, cmd byte) error {
 	case <-timer.C:
 		return errors.New("MQTT deadline before publish")
 	case m.requests <- r:
+		m.logger.Debugf("MQTT write requested: byte=0x%02x id=%s", cmd, r.id)
 	}
 
 	var (
@@ -333,7 +334,11 @@ func (m *mqttTransport) write(link <-chan struct{}, cmd byte) error {
 		case <-link:
 			return fmt.Errorf("MQTT command outcome unknown: %w", errOffline)
 		case <-timer.C:
-			return errors.New("MQTT write timed out; outcome unknown")
+			if token == nil || done != nil {
+				return fmt.Errorf("MQTT write timed out during publish (id=%s); outcome unknown", r.id)
+			}
+
+			return fmt.Errorf("MQTT write timed out waiting for bridge reply (id=%s); outcome unknown", r.id)
 		case token = <-r.published:
 			done = token.Done()
 		case <-done:
@@ -341,10 +346,14 @@ func (m *mqttTransport) write(link <-chan struct{}, cmd byte) error {
 				return errors.New("MQTT publish failed; outcome unknown")
 			}
 
+			m.logger.Debugf("MQTT publish complete: id=%s, awaiting bridge reply", r.id)
+
 			done = nil
 		case result := <-r.result:
 			switch result {
 			case "ok":
+				m.logger.Debugf("MQTT bridge reply: id=%s ok after %v", r.id, time.Since(now).Round(time.Millisecond))
+
 				return nil
 			case "invalid", "expired", "offline", "busy":
 				return fmt.Errorf("bridge rejected command: %s", result)

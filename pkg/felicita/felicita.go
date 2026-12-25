@@ -63,7 +63,7 @@ type Felicita struct {
 	closeOnce                   sync.Once
 	mu                          sync.Mutex
 	hasReceivedData             bool
-	isBuzzingOnTouch            bool
+	signalFlag                  byte
 	batteryLevel                byte
 	closed                      bool
 	localOption                 bool
@@ -125,10 +125,14 @@ func (f *Felicita) ConnectionStatus() scale.ConnectionStatus {
 
 // IsBuzzingOnTouch returns if the scale buzzer is turned on or not (on user interaction)
 func (f *Felicita) IsBuzzingOnTouch() bool {
+	return parseSignalFlag(f.rawSignalFlag())
+}
+
+func (f *Felicita) rawSignalFlag() byte {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.isBuzzingOnTouch
+	return f.signalFlag
 }
 
 // BatteryLevel returns the current battery level
@@ -588,7 +592,7 @@ func (f *Felicita) receiveData(_ *gatt.Characteristic, req []byte, err error) {
 type sample struct {
 	point   scale.DataPoint
 	battery byte
-	buzzer  bool
+	flag    byte
 }
 
 func decode(req []byte, received time.Time) (sample, bool) {
@@ -604,7 +608,7 @@ func decode(req []byte, received time.Time) (sample, bool) {
 	return sample{
 		point:   scale.DataPoint{TimeStamp: received, Weight: weight / 100, Unit: parseUnit(req[9:11])},
 		battery: req[15],
-		buzzer:  parseSignalFlag(req[14]),
+		flag:    req[14],
 	}, true
 }
 
@@ -613,7 +617,7 @@ func (f *Felicita) apply(s sample) bool {
 	first := !f.hasReceivedData
 	f.hasReceivedData = true
 	f.batteryLevel = s.battery
-	f.isBuzzingOnTouch = s.buzzer
+	f.signalFlag = s.flag
 	f.unit = s.point.Unit
 
 	return first
@@ -637,11 +641,19 @@ func (f *Felicita) deliverData(point scale.DataPoint) {
 }
 
 func (c command) toggleAndWait(target bool) error {
+	c.logger.Debugf("buzzer: flag=0x%02x, requesting touch=%t", c.rawSignalFlag(), target)
+
 	if err := c.send(cmdToggleBuzzer); err != nil {
-		return err
+		return fmt.Errorf("toggle buzzer to touch=%t (last flag=0x%02x): %w", target, c.rawSignalFlag(), err)
 	}
 
-	return c.waitForBuzzer(target)
+	if err := c.waitForBuzzer(target); err != nil {
+		return fmt.Errorf("buzzer write acknowledged, last flag=0x%02x: %w", c.rawSignalFlag(), err)
+	}
+
+	c.logger.Debugf("buzzer feedback: flag=0x%02x, touch=%t", c.rawSignalFlag(), target)
+
+	return nil
 }
 
 func (c command) waitForBuzzer(targetState bool) error {
